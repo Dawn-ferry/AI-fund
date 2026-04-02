@@ -6,10 +6,14 @@ from db import Database
 
 
 class FundHoldingAnalyzer:
+    """基金持仓与调仓分析。"""
+
     def __init__(self, db: Database):
+        """注入数据库访问对象。"""
         self.db = db
 
     def query_holding(self, fund_code: str, report_period: str) -> pd.DataFrame:
+        """查询单基金某报告期持仓明细。"""
         sql = """
         SELECT fund_code, report_period, stock_code, stock_name, shares, market_value, holding_ratio
         FROM fund_holding
@@ -19,6 +23,7 @@ class FundHoldingAnalyzer:
         return self.db.query_df(sql, {"fund_code": fund_code, "report_period": report_period})
 
     def rebalance_changes(self, fund_code: str, period_old: str, period_new: str) -> pd.DataFrame:
+        """对比两个报告期，识别新增/剔除/增持/减持。"""
         sql = """
         SELECT
             COALESCE(n.stock_code, o.stock_code) AS stock_code,
@@ -31,7 +36,7 @@ class FundHoldingAnalyzer:
             (SELECT * FROM fund_holding WHERE fund_code=:fund_code AND report_period=:period_new) n
         ON o.stock_code = n.stock_code
         """
-        # MySQL 不支持 FULL OUTER JOIN，使用 UNION ALL 模拟
+        # MySQL 不支持 FULL OUTER JOIN，这里通过 UNION ALL 模拟全量对比。
         sql = """
         SELECT
             t.stock_code,

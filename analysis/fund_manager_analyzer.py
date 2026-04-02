@@ -6,10 +6,14 @@ from db import Database
 
 
 class FundManagerAnalyzer:
+    """基金经理区间业绩排名分析。"""
+
     def __init__(self, db: Database):
+        """注入数据库访问对象。"""
         self.db = db
 
     def ranking(self, start_date: str, end_date: str) -> pd.DataFrame:
+        """按区间收益率对经理-基金组合进行排序。"""
         sql = """
         SELECT
             fm.manager_name,

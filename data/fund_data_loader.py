@@ -9,10 +9,14 @@ from db import Database
 
 
 class FundDataLoader:
+    """CSV 导入器：把外部基金数据写入数据库。"""
+
     def __init__(self, db: Database):
+        """注入数据库访问对象。"""
         self.db = db
 
     def load_fund_info_csv(self, csv_path: str) -> int:
+        """导入基金基础信息 CSV。"""
         df = pd.read_csv(csv_path)
         needed = ["fund_code", "fund_name"]
         self._check_cols(df, needed, csv_path)
@@ -39,6 +43,7 @@ class FundDataLoader:
         return len(records)
 
     def load_fund_nav_csv(self, csv_path: str) -> int:
+        """导入基金净值 CSV。"""
         df = pd.read_csv(csv_path)
         needed = ["fund_code", "nav_date", "unit_nav"]
         self._check_cols(df, needed, csv_path)
@@ -61,6 +66,7 @@ class FundDataLoader:
         return len(records)
 
     def load_fund_holding_csv(self, csv_path: str) -> int:
+        """导入基金持仓 CSV。"""
         df = pd.read_csv(csv_path)
         needed = ["fund_code", "report_period", "stock_code"]
         self._check_cols(df, needed, csv_path)
@@ -84,6 +90,7 @@ class FundDataLoader:
         return len(records)
 
     def load_fund_manager_csv(self, csv_path: str) -> int:
+        """导入基金经理 CSV。"""
         df = pd.read_csv(csv_path)
         needed = ["fund_code", "manager_name", "start_date"]
         self._check_cols(df, needed, csv_path)
@@ -108,6 +115,7 @@ class FundDataLoader:
 
     @staticmethod
     def _check_cols(df: pd.DataFrame, needed: list[str], path: str) -> None:
+        """校验 CSV 必需字段。"""
         missing = [c for c in needed if c not in df.columns]
         if missing:
             p = Path(path).name

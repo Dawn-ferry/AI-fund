@@ -5,6 +5,11 @@ from urllib.parse import quote_plus
 
 @dataclass
 class DBConfig:
+    """数据库连接配置。
+
+    优先读取环境变量；未配置时使用本地默认值。
+    """
+
     host: str = os.getenv("MYSQL_HOST", "127.0.0.1")
     port: int = int(os.getenv("MYSQL_PORT", "3306"))
     user: str = os.getenv("MYSQL_USER", "root")
@@ -14,6 +19,7 @@ class DBConfig:
 
     @property
     def sqlalchemy_uri(self) -> str:
+        """返回包含具体数据库名的 SQLAlchemy 连接串。"""
         pwd = quote_plus(self.password)
         return (
             f"mysql+pymysql://{self.user}:{pwd}"
@@ -22,6 +28,7 @@ class DBConfig:
 
     @property
     def sqlalchemy_server_uri(self) -> str:
+        """返回仅连接 MySQL 服务端的连接串（不指定数据库）。"""
         pwd = quote_plus(self.password)
         return (
             f"mysql+pymysql://{self.user}:{pwd}"

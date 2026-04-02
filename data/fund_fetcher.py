@@ -1,4 +1,12 @@
-﻿from __future__ import annotations
+﻿"""基金数据抓取模块。
+
+这个模块负责“具体抓取与入库动作”，涵盖：
+1. 基金基础信息、净值、经理、持仓、规模数据的抓取。
+2. 数据清洗、标准化与批量 UPSERT 入库。
+3. 重试、并发抓取、增量更新与重复数据清理。
+"""
+
+from __future__ import annotations
 
 import math
 import re
@@ -17,7 +25,14 @@ from db import Database
 
 
 class FundFetcher:
+    """基金数据抓取与入库服务。
+
+    负责从 AkShare/东财接口抓取基金基础信息、净值、经理、持仓、规模，
+    并通过 UPSERT 方式写入本地 MySQL。
+    """
+
     def __init__(self, db: Database):
+        """初始化抓取器及网络/批处理参数。"""
         self.db = db
         self.nav_headers = {"Referer": "https://fundf10.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
         self.request_retries = 3
@@ -25,7 +40,48 @@ class FundFetcher:
         self.api_retry_wait = 1.5
         self.nav_flush_batch = 5000
 
+    def _ensure_scale_tables(self) -> None:
+        """确保规模相关表存在（向后兼容老库结构）。"""
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fund_scale_market (
+                id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+                stat_date DATE NOT NULL,
+                fund_count INT NULL,
+                period_subscribe DECIMAL(20,2) NULL,
+                period_redeem DECIMAL(20,2) NULL,
+                end_total_share DECIMAL(20,2) NULL,
+                end_net_asset DECIMAL(20,2) NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_fund_scale_market_date (stat_date),
+                KEY idx_fund_scale_market_date (stat_date)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fund_scale_snapshot (
+                id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+                fund_code VARCHAR(16) NOT NULL,
+                stat_date DATE NOT NULL,
+                fund_name VARCHAR(128) NULL,
+                unit_nav DECIMAL(16,6) NULL,
+                latest_total_shares DECIMAL(24,2) NULL,
+                total_raised_scale DECIMAL(24,2) NULL,
+                manager_name VARCHAR(64) NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_fund_scale_snapshot (fund_code, stat_date),
+                KEY idx_fund_scale_snapshot_date (stat_date),
+                CONSTRAINT fk_fund_scale_snapshot_info
+                    FOREIGN KEY (fund_code) REFERENCES fund_info(fund_code)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+
     def _retry_call(self, func, *args, retries: int | None = None, name: str = "接口"):
+        """通用重试调用封装，失败时抛出包含接口名的错误。"""
         retries = retries or self.request_retries
         last_err = None
         for attempt in range(1, retries + 1):
@@ -39,6 +95,7 @@ class FundFetcher:
         raise RuntimeError(f"{name}失败: {last_err}")
 
     def _load_fund_codes_from_db(self, limit: int | None = None) -> list[str]:
+        """从库内基金基础表读取代码列表。"""
         sql = "SELECT DISTINCT fund_code FROM fund_info ORDER BY fund_code"
         if limit:
             sql += f" LIMIT {int(limit)}"
@@ -60,6 +117,7 @@ class FundFetcher:
 
     @staticmethod
     def _to_float(v):
+        """把原始值安全转换为 float；无效值返回 None。"""
         if v is None or v == "" or (isinstance(v, float) and math.isnan(v)):
             return None
         if isinstance(v, str):
@@ -73,6 +131,7 @@ class FundFetcher:
 
     @staticmethod
     def _to_str(v) -> str | None:
+        """把原始值安全转换为字符串；无效值返回 None。"""
         if v is None:
             return None
         s = str(v).strip()
@@ -81,7 +140,22 @@ class FundFetcher:
         return s
 
     @staticmethod
+    def _to_date_str(v) -> str | None:
+        """把日期值标准化为 YYYY-MM-DD。"""
+        s = FundFetcher._to_str(v)
+        if not s:
+            return None
+        try:
+            dt = pd.to_datetime(s)
+        except Exception:
+            return None
+        if pd.isna(dt):
+            return None
+        return dt.strftime("%Y-%m-%d")
+
+    @staticmethod
     def _norm_code(v) -> str | None:
+        """标准化基金代码为 6 位字符串。"""
         s = FundFetcher._to_str(v)
         if not s:
             return None
@@ -92,6 +166,7 @@ class FundFetcher:
         return s
 
     def _upsert(self, sql: str, records: list[dict], batch_size: int = 1000) -> int:
+        """按批执行 UPSERT，返回处理记录数。"""
         if not records:
             return 0
         stmt = text(sql)
@@ -104,6 +179,7 @@ class FundFetcher:
         return total
 
     def _duplicate_extra_count(self, table: str, key_cols: list[str]) -> int:
+        """统计某表按唯一键应删的重复“多余行”数量。"""
         cols = ", ".join(key_cols)
         sql = f"""
         SELECT COALESCE(SUM(c - 1), 0) AS dup_cnt
@@ -118,6 +194,7 @@ class FundFetcher:
         return int(df.iloc[0]["dup_cnt"]) if not df.empty else 0
 
     def _delete_duplicate_rows(self, table: str, key_cols: list[str]) -> int:
+        """删除重复行，保留每组唯一键最小 id 的记录。"""
         extras = self._duplicate_extra_count(table, key_cols)
         if extras <= 0:
             return 0
@@ -133,17 +210,22 @@ class FundFetcher:
         return extras
 
     def fix_duplicates(self) -> dict:
+        """清理各基金表重复数据并返回清理统计。"""
+        self._ensure_scale_tables()
         result = {
             "fund_info_removed": self._delete_duplicate_rows("fund_info", ["fund_code"]),
             "fund_nav_removed": self._delete_duplicate_rows("fund_nav", ["fund_code", "nav_date"]),
             "fund_holding_removed": self._delete_duplicate_rows("fund_holding", ["fund_code", "report_period", "stock_code"]),
             "fund_manager_removed": self._delete_duplicate_rows("fund_manager", ["fund_code", "manager_name", "start_date"]),
+            "fund_scale_market_removed": self._delete_duplicate_rows("fund_scale_market", ["stat_date"]),
+            "fund_scale_snapshot_removed": self._delete_duplicate_rows("fund_scale_snapshot", ["fund_code", "stat_date"]),
         }
         # 同名基金可能是不同份额(A/C/I等)，默认不做语义删除，避免误删与锁冲突
         result["fund_info_semantic_removed"] = 0
         return result
 
     def fetch_fund_info(self, limit: int | None = None) -> pd.DataFrame:
+        """抓取基金基础列表（代码、名称、类型）。"""
         df = self._retry_call(ak.fund_name_em, name="基金基础列表")
         # 兼容不同列顺序，仅取前 4 列中的关键字段
         cols = df.columns.tolist()
@@ -161,6 +243,7 @@ class FundFetcher:
         return out
 
     def sync_fund_info(self, limit: int | None = None) -> tuple[int, list[str]]:
+        """同步基金基础信息到数据库，并返回写入条数与代码列表。"""
         try:
             info_df = self.fetch_fund_info(limit=limit)
         except Exception as exc:
@@ -218,13 +301,14 @@ class FundFetcher:
         cnt = self._upsert(sql, dedup_records)
         return cnt, [r["fund_code"] for r in dedup_records if r["fund_code"]]
 
-    def _query_existing_max_nav_date(self, fund_codes: Iterable[str]) -> dict[str, date]:
+    def _query_existing_nav_bounds(self, fund_codes: Iterable[str]) -> dict[str, tuple[date, date]]:
+        """查询每只基金已入库净值的最早/最晚日期。"""
         codes = list(set(fund_codes))
         if not codes:
             return {}
         code_list = ",".join([f"'{c}'" for c in codes])
         sql = f"""
-        SELECT fund_code, MAX(nav_date) AS max_date
+        SELECT fund_code, MIN(nav_date) AS min_date, MAX(nav_date) AS max_date
         FROM fund_nav
         WHERE fund_code IN ({code_list})
         GROUP BY fund_code
@@ -234,11 +318,71 @@ class FundFetcher:
             return {}
         out = {}
         for _, r in df.iterrows():
-            if pd.notna(r["max_date"]):
-                out[str(r["fund_code"])] = pd.to_datetime(r["max_date"]).date()
+            if pd.notna(r["min_date"]) and pd.notna(r["max_date"]):
+                out[str(r["fund_code"])] = (
+                    pd.to_datetime(r["min_date"]).date(),
+                    pd.to_datetime(r["max_date"]).date(),
+                )
         return out
 
+    def _fetch_nav_from_pingzhongdata(
+        self, code: str, start_date: str, end_date: str
+    ) -> list[dict]:
+        """从 EastMoney pingzhongdata 拉取基金全历史净值并按区间过滤。"""
+        import json
+
+        rows: list[dict] = []
+        session = requests.Session()
+        session.trust_env = False
+        ts = int(time.time() * 1000)
+        url = f"https://fund.eastmoney.com/pingzhongdata/{code}.js?v={ts}"
+        resp = session.get(url, headers=self.nav_headers, timeout=self.request_timeout)
+        resp.raise_for_status()
+        txt = resp.text
+
+        m_net = re.search(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", txt, re.S)
+        if not m_net:
+            return rows
+        net_arr = json.loads(m_net.group(1))
+
+        accum_map: dict[int, float] = {}
+        m_acc = re.search(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", txt, re.S)
+        if m_acc:
+            try:
+                acc_arr = json.loads(m_acc.group(1))
+                for pair in acc_arr:
+                    if isinstance(pair, list) and len(pair) >= 2:
+                        accum_map[int(pair[0])] = float(pair[1])
+            except Exception:
+                accum_map = {}
+
+        s = pd.to_datetime(start_date)
+        e = pd.to_datetime(end_date)
+        for item in net_arr:
+            try:
+                ts_ms = int(item.get("x"))
+                dt = pd.to_datetime(ts_ms, unit="ms")
+                if dt < s or dt > e:
+                    continue
+                unit_nav = self._to_float(item.get("y"))
+                if unit_nav is None:
+                    continue
+                daily_ret = self._to_float(item.get("equityReturn"))
+                rows.append(
+                    {
+                        "fund_code": code,
+                        "nav_date": dt.strftime("%Y-%m-%d"),
+                        "unit_nav": unit_nav,
+                        "accum_nav": accum_map.get(ts_ms),
+                        "daily_return": daily_ret,
+                    }
+                )
+            except Exception:
+                continue
+        return rows
+
     def _fetch_nav_for_code(self, code: str, start_date: str, end_date: str) -> list[dict]:
+        """按代码抓取净值区间数据（分页）。"""
         rows: list[dict] = []
         page = 1
         page_size = 200
@@ -310,6 +454,28 @@ class FundFetcher:
                 break
             page += 1
 
+        # 东财该接口在部分基金上只返回“最近数据”。若覆盖不足则回退到全历史源。
+        req_start = pd.to_datetime(start_date)
+        req_end = pd.to_datetime(end_date)
+        req_days = max((req_end - req_start).days, 1)
+        fallback = False
+        if not rows:
+            fallback = True
+        else:
+            tmp = pd.DataFrame(rows)
+            got_start = pd.to_datetime(tmp["nav_date"]).min()
+            got_end = pd.to_datetime(tmp["nav_date"]).max()
+            got_days = max((got_end - got_start).days, 1)
+            if (got_start - req_start).days > 10 or got_days < int(req_days * 0.6):
+                fallback = True
+
+        if fallback:
+            try:
+                fallback_rows = self._fetch_nav_from_pingzhongdata(code, start_date, end_date)
+                if fallback_rows:
+                    return fallback_rows
+            except Exception:
+                pass
         return rows
 
     def sync_fund_nav(
@@ -319,6 +485,7 @@ class FundFetcher:
         end_date: str,
         workers: int = 8,
     ) -> int:
+        """并发同步基金净值（增量更新）。"""
         # 预过滤：仅保留在开放式基金日行情里出现的代码，显著减少无效请求
         open_code_set: set[str] = set()
         try:
@@ -333,16 +500,27 @@ class FundFetcher:
             if skipped > 0:
                 print(f"[基金净值] 预过滤跳过 {skipped} 只无净值代码")
 
-        existing_map = self._query_existing_max_nav_date(fund_codes)
+        existing_bounds = self._query_existing_nav_bounds(fund_codes)
         tasks = []
         for code in fund_codes:
-            s = start_date
-            if code in existing_map:
-                nxt = (existing_map[code] + timedelta(days=1)).strftime("%Y-%m-%d")
-                if nxt > s:
-                    s = nxt
-            if s <= end_date:
-                tasks.append((code, s, end_date))
+            if code not in existing_bounds:
+                tasks.append((code, start_date, end_date))
+                continue
+            min_d, max_d = existing_bounds[code]
+            req_start = pd.to_datetime(start_date).date()
+            req_end = pd.to_datetime(end_date).date()
+
+            # 补历史缺口：请求起始日早于库内最早日期。
+            if req_start < min_d:
+                left_end = min_d - timedelta(days=1)
+                if req_start <= left_end:
+                    tasks.append((code, req_start.strftime("%Y-%m-%d"), left_end.strftime("%Y-%m-%d")))
+
+            # 补最新缺口：请求截止日晚于库内最新日期。
+            if max_d < req_end:
+                right_start = max_d + timedelta(days=1)
+                if right_start <= req_end:
+                    tasks.append((code, right_start.strftime("%Y-%m-%d"), req_end.strftime("%Y-%m-%d")))
 
         if not tasks:
             print("[基金净值] 无需更新")
@@ -368,20 +546,7 @@ class FundFetcher:
                     if recs:
                         pending_records.extend(recs)
                         if len(pending_records) >= self.nav_flush_batch:
-                            total_written += self._upsert(
-                                """
-                                INSERT INTO fund_nav
-                                (fund_code, nav_date, unit_nav, accum_nav, daily_return)
-                                VALUES
-                                (:fund_code, :nav_date, :unit_nav, :accum_nav, :daily_return)
-                                ON DUPLICATE KEY UPDATE
-                                unit_nav=VALUES(unit_nav),
-                                accum_nav=VALUES(accum_nav),
-                                daily_return=VALUES(daily_return),
-                                updated_at=CURRENT_TIMESTAMP
-                                """,
-                                pending_records,
-                            )
+                            total_written += self._upsert_nav_records(pending_records)
                             pending_records = []
                 except Exception as exc:
                     print(f"[警告] 基金净值拉取失败 {code}: {exc}")
@@ -389,24 +554,27 @@ class FundFetcher:
                     print(f"[基金净值进度] {done}/{len(tasks)}")
 
         if pending_records:
-            total_written += self._upsert(
-                """
-                INSERT INTO fund_nav
-                (fund_code, nav_date, unit_nav, accum_nav, daily_return)
-                VALUES
-                (:fund_code, :nav_date, :unit_nav, :accum_nav, :daily_return)
-                ON DUPLICATE KEY UPDATE
-                unit_nav=VALUES(unit_nav),
-                accum_nav=VALUES(accum_nav),
-                daily_return=VALUES(daily_return),
-                updated_at=CURRENT_TIMESTAMP
-                """,
-                pending_records,
-            )
+            total_written += self._upsert_nav_records(pending_records)
 
         return total_written
 
+    def _upsert_nav_records(self, records: list[dict]) -> int:
+        """统一处理净值 UPSERT，降低重复 SQL 维护成本。"""
+        sql = """
+        INSERT INTO fund_nav
+        (fund_code, nav_date, unit_nav, accum_nav, daily_return)
+        VALUES
+        (:fund_code, :nav_date, :unit_nav, :accum_nav, :daily_return)
+        ON DUPLICATE KEY UPDATE
+        unit_nav=VALUES(unit_nav),
+        accum_nav=VALUES(accum_nav),
+        daily_return=VALUES(daily_return),
+        updated_at=CURRENT_TIMESTAMP
+        """
+        return self._upsert(sql, records)
+
     def sync_fund_manager(self, valid_codes: set[str]) -> int:
+        """同步基金经理信息。"""
         try:
             df = self._retry_call(ak.fund_manager_em, name="基金经理列表")
         except Exception as exc:
@@ -447,6 +615,7 @@ class FundFetcher:
         return self._upsert(sql, records)
 
     def _fetch_holding_for_code_year(self, code: str, year: int) -> list[dict]:
+        """抓取单只基金某年度的季度持仓明细。"""
         params = {
             "type": "jjcc",
             "code": code,
@@ -497,6 +666,7 @@ class FundFetcher:
         return records
 
     def sync_fund_holding(self, fund_codes: list[str], years: list[int], workers: int = 6) -> int:
+        """并发同步基金持仓明细。"""
         if not years:
             return 0
         tasks = [(c, y) for c in fund_codes for y in years]
@@ -540,38 +710,99 @@ class FundFetcher:
         limit: int | None = None,
         with_holding: bool = False,
         holding_years: list[int] | None = None,
+        with_scale: bool = False,
     ) -> dict:
-        info_cnt, fund_codes = self.sync_fund_info(limit=limit)
-        code_set = set(fund_codes)
+        """兼容旧接口：委托给独立的采集编排模块。"""
+        from data.fund_collection_service import FundCollectionOptions, FundCollectionService
 
-        nav_cnt = 0
-        if fund_codes:
-            try:
-                nav_cnt = self.sync_fund_nav(fund_codes, start_date=start_date, end_date=end_date, workers=workers)
-            except Exception as exc:
-                print(f"[警告] 基金净值阶段失败: {exc}")
-        else:
-            print("[警告] 可用基金代码为空，跳过净值/持仓拉取")
+        collector = FundCollectionService(self)
+        return collector.collect(
+            FundCollectionOptions(
+                start_date=start_date,
+                end_date=end_date,
+                workers=workers,
+                limit=limit,
+                with_holding=with_holding,
+                holding_years=holding_years,
+                with_scale=with_scale,
+            )
+        )
 
-        manager_cnt = 0
-        if code_set:
-            try:
-                manager_cnt = self.sync_fund_manager(code_set)
-            except Exception as exc:
-                print(f"[警告] 基金经理阶段失败: {exc}")
+    def sync_fund_scale_market(self) -> int:
+        """同步市场总规模与期间申赎（季度口径）。"""
+        df = self._retry_call(ak.fund_scale_change_em, name="基金规模变动")
+        if df is None or df.empty:
+            return 0
+        records = []
+        for _, r in df.iterrows():
+            stat_date = self._to_date_str(r.get("截止日期"))
+            if not stat_date:
+                continue
+            records.append(
+                {
+                    "stat_date": stat_date,
+                    "fund_count": int(r.get("基金家数")) if pd.notna(r.get("基金家数")) else None,
+                    "period_subscribe": self._to_float(r.get("期间申购")),
+                    "period_redeem": self._to_float(r.get("期间赎回")),
+                    "end_total_share": self._to_float(r.get("期末总份额")),
+                    "end_net_asset": self._to_float(r.get("期末净资产")),
+                }
+            )
+        sql = """
+        INSERT INTO fund_scale_market
+        (stat_date, fund_count, period_subscribe, period_redeem, end_total_share, end_net_asset)
+        VALUES
+        (:stat_date, :fund_count, :period_subscribe, :period_redeem, :end_total_share, :end_net_asset)
+        ON DUPLICATE KEY UPDATE
+        fund_count=VALUES(fund_count),
+        period_subscribe=VALUES(period_subscribe),
+        period_redeem=VALUES(period_redeem),
+        end_total_share=VALUES(end_total_share),
+        end_net_asset=VALUES(end_net_asset),
+        updated_at=CURRENT_TIMESTAMP
+        """
+        return self._upsert(sql, records)
 
-        holding_cnt = 0
-        if with_holding and fund_codes:
-            years = holding_years or [date.today().year]
-            try:
-                holding_cnt = self.sync_fund_holding(fund_codes, years=years, workers=max(2, workers // 2))
-            except Exception as exc:
-                print(f"[警告] 基金持仓阶段失败: {exc}")
+    def sync_fund_scale_snapshot(self, valid_codes: set[str] | None = None) -> int:
+        """同步基金规模快照（日口径）。"""
+        df = self._retry_call(ak.fund_scale_open_sina, name="基金规模快照")
+        if df is None or df.empty:
+            return 0
+        valid_codes = valid_codes or set()
+        records = []
+        for _, r in df.iterrows():
+            fund_code = self._norm_code(r.get("基金代码"))
+            if not fund_code:
+                continue
+            if valid_codes and fund_code not in valid_codes:
+                continue
+            stat_date = self._to_date_str(r.get("更新日期"))
+            if not stat_date:
+                continue
+            records.append(
+                {
+                    "fund_code": fund_code,
+                    "stat_date": stat_date,
+                    "fund_name": self._to_str(r.get("基金简称")),
+                    "unit_nav": self._to_float(r.get("单位净值")),
+                    "latest_total_shares": self._to_float(r.get("最近总份额")),
+                    "total_raised_scale": self._to_float(r.get("总募集规模")),
+                    "manager_name": self._to_str(r.get("基金经理")),
+                }
+            )
+        sql = """
+        INSERT INTO fund_scale_snapshot
+        (fund_code, stat_date, fund_name, unit_nav, latest_total_shares, total_raised_scale, manager_name)
+        VALUES
+        (:fund_code, :stat_date, :fund_name, :unit_nav, :latest_total_shares, :total_raised_scale, :manager_name)
+        ON DUPLICATE KEY UPDATE
+        fund_name=VALUES(fund_name),
+        unit_nav=VALUES(unit_nav),
+        latest_total_shares=VALUES(latest_total_shares),
+        total_raised_scale=VALUES(total_raised_scale),
+        manager_name=VALUES(manager_name),
+        updated_at=CURRENT_TIMESTAMP
+        """
+        return self._upsert(sql, records)
 
-        return {
-            "fund_info": info_cnt,
-            "fund_nav": nav_cnt,
-            "fund_manager": manager_cnt,
-            "fund_holding": holding_cnt,
-            "fund_count": len(fund_codes),
-        }
+

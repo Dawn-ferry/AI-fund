@@ -6,25 +6,11 @@ from db import Database
 
 
 class DCABacktester:
-    def __init__(self, db: Database):
-        self.db = db
+    """基金定投回测器。"""
 
-    def backtest_stock(
-        self,
-        stock_code: str,
-        start_date: str,
-        end_date: str,
-        amount_per_period: float,
-        frequency: str = "M",
-    ) -> pd.DataFrame:
-        sql = """
-        SELECT trade_date, close
-        FROM stock_daily
-        WHERE stock_code=:code AND trade_date BETWEEN :start_date AND :end_date
-        ORDER BY trade_date
-        """
-        df = self.db.query_df(sql, {"code": stock_code, "start_date": start_date, "end_date": end_date})
-        return self._run_dca(df, "trade_date", "close", amount_per_period, frequency, stock_code)
+    def __init__(self, db: Database):
+        """注入数据库访问对象。"""
+        self.db = db
 
     def backtest_fund(
         self,
@@ -34,6 +20,7 @@ class DCABacktester:
         amount_per_period: float,
         frequency: str = "M",
     ) -> pd.DataFrame:
+        """读取基金净值并执行定投回测。"""
         sql = """
         SELECT nav_date, unit_nav
         FROM fund_nav
@@ -52,6 +39,7 @@ class DCABacktester:
         frequency: str,
         symbol: str,
     ) -> pd.DataFrame:
+        """通用定投计算内核。"""
         if df.empty:
             return pd.DataFrame()
 
@@ -63,6 +51,7 @@ class DCABacktester:
         if period_prices.empty:
             return pd.DataFrame()
 
+        # 以重采样后的期末价格作为每期定投成交价。
         units = amount_per_period / period_prices
         cum_units = units.cumsum()
         invested = pd.Series(amount_per_period, index=period_prices.index).cumsum()
@@ -86,6 +75,7 @@ class DCABacktester:
 
     @staticmethod
     def compare_best(results: list[pd.DataFrame]) -> pd.DataFrame:
+        """多标的回测结果汇总，按收益率降序排序。"""
         valid = [r for r in results if not r.empty]
         if not valid:
             return pd.DataFrame()

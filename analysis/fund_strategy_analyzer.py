@@ -259,6 +259,44 @@ class FundStrategyAnalyzer:
         excess = annual_return - float(peer_df["annual_return"].median())
         return float(rank_pct), float(excess)
 
+    def _calc_benchmark_annual_return(
+        self, code: str, start_date: str, end_date: str
+    ) -> float | None:
+        """读取基金对应基准指数并计算区间年化收益率(%)。"""
+        sql = """
+        SELECT nav_date, close_value, daily_return
+        FROM fund_benchmark_index
+        WHERE fund_code=:code
+          AND nav_date BETWEEN :start_date AND :end_date
+        ORDER BY nav_date
+        """
+        df = self._safe_query_df(
+            sql, {"code": code, "start_date": start_date, "end_date": end_date}
+        )
+        if df.empty or len(df) < 2:
+            return None
+
+        df["nav_date"] = pd.to_datetime(df["nav_date"], errors="coerce")
+        df["close_value"] = pd.to_numeric(df["close_value"], errors="coerce")
+        df = df.dropna(subset=["nav_date"]).sort_values("nav_date")
+        if df.empty:
+            return None
+
+        close = df["close_value"].dropna()
+        if len(close) >= 2 and float(close.iloc[0]) > 0:
+            start_v = float(close.iloc[0])
+            end_v = float(close.iloc[-1])
+            days = max((df["nav_date"].iloc[-1] - df["nav_date"].iloc[0]).days, 1)
+            return float(((end_v / start_v) ** (365 / days) - 1) * 100)
+
+        daily_pct = pd.to_numeric(df["daily_return"], errors="coerce").dropna()
+        if daily_pct.empty:
+            return None
+        daily_dec = daily_pct / 100.0
+        years = max(len(daily_dec), 1) / 252.0
+        cumulative = float((1.0 + daily_dec).prod() - 1.0)
+        return float(((1.0 + cumulative) ** (1.0 / max(years, 1e-6)) - 1.0) * 100.0)
+
     def _calc_manager_stability(self, code: str, end_date: str) -> float:
         """把经理任职年限与更换频次映射为稳定性分。"""
         sql = """
@@ -338,7 +376,17 @@ class FundStrategyAnalyzer:
         )
 
         peer_df, peer_avg = self._calc_peer_metrics(fund_type, use_start, use_end)
-        rank_pct, excess = self._calc_peer_rank(peer_df, core["annual_return"])
+        rank_pct, _ = self._calc_peer_rank(peer_df, core["annual_return"])
+        benchmark_annual = self._calc_benchmark_annual_return(code, use_start, use_end)
+        market_annual = (
+            benchmark_annual
+            if benchmark_annual is not None
+            else float(peer_avg["annual_return_avg"])
+        )
+        excess = core["annual_return"] - market_annual
+        market_return_source = (
+            "benchmark_index" if benchmark_annual is not None else "peer_avg_fallback"
+        )
 
         ret_score = (
             0.45
@@ -446,6 +494,8 @@ class FundStrategyAnalyzer:
                 "peer_avg_max_drawdown": round(peer_avg["max_drawdown_avg"], 4),
                 "peer_avg_annual_vol": round(peer_avg["annual_vol_avg"], 4),
                 "peer_avg_sharpe": round(peer_avg["sharpe_avg"], 4),
+                "market_annual_return": round(market_annual, 4),
+                "market_return_source": market_return_source,
                 "rank_pct": round(rank_pct, 4),
                 "excess_return": round(excess, 4),
             },
@@ -1606,9 +1656,17 @@ class FundStrategyAnalyzer:
         daily_avg_return = float(daily_pct.mean())
 
         # 3) 收益分解（统一累计收益口径）
-        peer_annual_return = float(analysis["metrics"].get("peer_avg_annual_return", 0.0)) / 100
-        peer_cum_return = (1 + peer_annual_return) ** years - 1
-        excess_return = cumulative_return - peer_cum_return
+        market_annual_return = (
+            float(
+                analysis["metrics"].get(
+                    "market_annual_return",
+                    analysis["metrics"].get("peer_avg_annual_return", 0.0),
+                )
+            )
+            / 100
+        )
+        market_cum_return = (1 + market_annual_return) ** years - 1
+        excess_return = cumulative_return - market_cum_return
         timing_return = excess_return * 0.4
         stock_selection_return = excess_return * 0.6
 
@@ -1783,9 +1841,17 @@ class FundStrategyAnalyzer:
         annual_return = float((1 + cumulative_return) ** (1 / years) - 1)
         daily_avg_return = float(daily_pct.mean())
 
-        peer_annual_return = float(analysis["metrics"].get("peer_avg_annual_return", 0.0)) / 100
-        peer_cum_return = (1 + peer_annual_return) ** years - 1
-        excess_return = cumulative_return - peer_cum_return
+        market_annual_return = (
+            float(
+                analysis["metrics"].get(
+                    "market_annual_return",
+                    analysis["metrics"].get("peer_avg_annual_return", 0.0),
+                )
+            )
+            / 100
+        )
+        market_cum_return = (1 + market_annual_return) ** years - 1
+        excess_return = cumulative_return - market_cum_return
         timing_return = excess_return * 0.4
         stock_selection_return = excess_return * 0.6
 
@@ -1827,7 +1893,7 @@ class FundStrategyAnalyzer:
                     "daily_avg_return": round(daily_avg_return * 100, 4),
                 },
                 "decomposition": [
-                    {"source": "市场收益", "contribution": round(peer_cum_return * 100, 2), "description": "同类基金平均收益（近似被动收益）"},
+                    {"source": "市场收益", "contribution": round(market_cum_return * 100, 2), "description": "优先使用基准指数收益，缺失时回退同类平均收益"},
                     {"source": "超额收益", "contribution": round(excess_return * 100, 2), "description": "相对同类平均收益的主动收益"},
                     {"source": "择时收益", "contribution": round(timing_return * 100, 2), "description": "按超额收益口径估算的择时贡献"},
                     {"source": "选股收益", "contribution": round(stock_selection_return * 100, 2), "description": "按超额收益口径估算的选股贡献"},

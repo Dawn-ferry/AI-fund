@@ -80,6 +80,29 @@ class FundFetcher:
             """
         )
 
+    def _ensure_benchmark_table(self) -> None:
+        """确保基金基准指数表存在（向后兼容老库结构）。"""
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fund_benchmark_index (
+                id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+                fund_code VARCHAR(16) NOT NULL,
+                benchmark_code VARCHAR(32) NOT NULL,
+                benchmark_name VARCHAR(128) NULL,
+                nav_date DATE NOT NULL,
+                close_value DECIMAL(16,6) NULL,
+                daily_return DECIMAL(10,4) NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_fund_benchmark_index (fund_code, nav_date),
+                KEY idx_benchmark_code_date (benchmark_code, nav_date),
+                KEY idx_fund_benchmark_date (fund_code, nav_date),
+                CONSTRAINT fk_fund_benchmark_info
+                    FOREIGN KEY (fund_code) REFERENCES fund_info(fund_code)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+
     def _retry_call(self, func, *args, retries: int | None = None, name: str = "接口"):
         """通用重试调用封装，失败时抛出包含接口名的错误。"""
         retries = retries or self.request_retries
@@ -165,6 +188,130 @@ class FundFetcher:
             return s.split(".")[-1].zfill(6)
         return s
 
+    @staticmethod
+    def _norm_index_symbol(v) -> str | None:
+        """标准化指数代码到 AkShare 常用形态（优先 6 位数字）。"""
+        s = FundFetcher._to_str(v)
+        if not s:
+            return None
+        s = s.strip()
+        if "." in s:
+            left = s.split(".")[0]
+            if left.isdigit():
+                return left.zfill(6)
+            return left
+        if s.lower().startswith(("sh", "sz")) and s[2:].isdigit():
+            return s[2:].zfill(6)
+        if s.isdigit():
+            return s.zfill(6)
+        return s
+
+    @staticmethod
+    def _to_em_index_symbol(v) -> str | None:
+        """转换为东财指数接口常用 symbol，如 sh000300 / sz399001。"""
+        s = FundFetcher._to_str(v)
+        if not s:
+            return None
+        s = s.strip().lower()
+        if s.startswith(("sh", "sz")) and s[2:].isdigit():
+            return s
+        core = FundFetcher._norm_index_symbol(s)
+        if not core:
+            return None
+        if core.startswith("399"):
+            return f"sz{core}"
+        return f"sh{core}"
+
+    @staticmethod
+    def _extract_index_code_from_text(v) -> str | None:
+        """从业绩基准文本中提取 6 位指数代码。"""
+        s = FundFetcher._to_str(v)
+        if not s:
+            return None
+        m = re.search(r"(\d{6})", s)
+        if not m:
+            return None
+        return m.group(1)
+
+    def _fetch_index_hist_df(
+        self, benchmark_code: str, start_date: str, end_date: str
+    ) -> pd.DataFrame:
+        """抓取指数日线并返回标准化后的 DataFrame。"""
+        symbol = self._norm_index_symbol(benchmark_code)
+        if not symbol:
+            return pd.DataFrame()
+        s_dt = pd.to_datetime(start_date)
+        e_dt = pd.to_datetime(end_date)
+
+        def _std_from_df(df_raw: pd.DataFrame) -> pd.DataFrame:
+            if df_raw is None or df_raw.empty:
+                return pd.DataFrame()
+            col_map = {str(c): c for c in df_raw.columns}
+            date_col = col_map.get("日期") or col_map.get("date")
+            close_col = col_map.get("收盘") or col_map.get("close")
+            pct_col = col_map.get("涨跌幅") or col_map.get("pct_chg")
+            if not date_col:
+                return pd.DataFrame()
+
+            out = pd.DataFrame()
+            out["nav_date"] = pd.to_datetime(df_raw[date_col], errors="coerce")
+            if close_col:
+                out["close_value"] = df_raw[close_col].map(self._to_float)
+            else:
+                out["close_value"] = None
+            if pct_col:
+                out["daily_return"] = df_raw[pct_col].map(self._to_float)
+            else:
+                out["daily_return"] = None
+            out = out.dropna(subset=["nav_date"])
+            if out.empty:
+                return out
+            out = out[(out["nav_date"] >= s_dt) & (out["nav_date"] <= e_dt)]
+            out["nav_date"] = out["nav_date"].dt.strftime("%Y-%m-%d")
+            return out
+
+        em_symbol = self._to_em_index_symbol(symbol)
+        if em_symbol:
+            try:
+                df1 = self._retry_call(
+                    ak.stock_zh_index_daily_em,
+                    em_symbol,
+                    name=f"指数行情(stock_zh_index_daily_em:{em_symbol})",
+                )
+                out1 = _std_from_df(df1)
+                if not out1.empty:
+                    return out1
+            except Exception:
+                pass
+
+        if em_symbol:
+            try:
+                df2 = self._retry_call(
+                    ak.stock_zh_index_daily,
+                    em_symbol,
+                    name=f"指数行情(stock_zh_index_daily:{em_symbol})",
+                )
+                out2 = _std_from_df(df2)
+                if not out2.empty:
+                    return out2
+            except Exception:
+                pass
+
+        start_compact = s_dt.strftime("%Y%m%d")
+        end_compact = e_dt.strftime("%Y%m%d")
+        try:
+            df3 = self._retry_call(
+                ak.index_zh_a_hist,
+                symbol,
+                "daily",
+                start_compact,
+                end_compact,
+                name=f"指数行情(index_zh_a_hist:{symbol})",
+            )
+            return _std_from_df(df3)
+        except Exception:
+            return pd.DataFrame()
+
     def _upsert(self, sql: str, records: list[dict], batch_size: int = 1000) -> int:
         """按批执行 UPSERT，返回处理记录数。"""
         if not records:
@@ -212,6 +359,7 @@ class FundFetcher:
     def fix_duplicates(self) -> dict:
         """清理各基金表重复数据并返回清理统计。"""
         self._ensure_scale_tables()
+        self._ensure_benchmark_table()
         result = {
             "fund_info_removed": self._delete_duplicate_rows("fund_info", ["fund_code"]),
             "fund_nav_removed": self._delete_duplicate_rows("fund_nav", ["fund_code", "nav_date"]),
@@ -219,10 +367,160 @@ class FundFetcher:
             "fund_manager_removed": self._delete_duplicate_rows("fund_manager", ["fund_code", "manager_name", "start_date"]),
             "fund_scale_market_removed": self._delete_duplicate_rows("fund_scale_market", ["stat_date"]),
             "fund_scale_snapshot_removed": self._delete_duplicate_rows("fund_scale_snapshot", ["fund_code", "stat_date"]),
+            "fund_benchmark_index_removed": self._delete_duplicate_rows("fund_benchmark_index", ["fund_code", "nav_date"]),
         }
         # 同名基金可能是不同份额(A/C/I等)，默认不做语义删除，避免误删与锁冲突
         result["fund_info_semantic_removed"] = 0
         return result
+
+    def sync_fund_benchmark_index(
+        self,
+        fund_code: str,
+        benchmark_code: str,
+        start_date: str,
+        end_date: str,
+        benchmark_name: str | None = None,
+    ) -> int:
+        """抓取并入库单只基金对应基准指数日线。"""
+        self._ensure_benchmark_table()
+        fund = self._norm_code(fund_code)
+        if not fund:
+            raise ValueError("fund_code 或 benchmark_code 无效")
+        hist = self._fetch_index_hist_df(benchmark_code, start_date, end_date)
+        if hist.empty:
+            return 0
+
+        records: list[dict] = []
+        for _, r in hist.iterrows():
+            records.append(
+                {
+                    "fund_code": fund,
+                    "benchmark_code": self._to_str(benchmark_code)
+                    or self._norm_index_symbol(benchmark_code),
+                    "benchmark_name": self._to_str(benchmark_name),
+                    "nav_date": r.get("nav_date"),
+                    "close_value": self._to_float(r.get("close_value")),
+                    "daily_return": self._to_float(r.get("daily_return")),
+                }
+            )
+
+        sql = """
+        INSERT INTO fund_benchmark_index
+        (fund_code, benchmark_code, benchmark_name, nav_date, close_value, daily_return)
+        VALUES
+        (:fund_code, :benchmark_code, :benchmark_name, :nav_date, :close_value, :daily_return)
+        ON DUPLICATE KEY UPDATE
+        benchmark_code=VALUES(benchmark_code),
+        benchmark_name=VALUES(benchmark_name),
+        close_value=VALUES(close_value),
+        daily_return=VALUES(daily_return),
+        updated_at=CURRENT_TIMESTAMP
+        """
+        return self._upsert(sql, records)
+
+    def sync_all_fund_benchmark_index(
+        self,
+        start_date: str,
+        end_date: str,
+        limit: int | None = None,
+        fallback_benchmark_code: str = "000300",
+    ) -> dict:
+        """批量抓取全部基金基准指数并入库。"""
+        self._ensure_benchmark_table()
+        sql = """
+        SELECT fund_code, benchmark, fund_name
+        FROM fund_info
+        ORDER BY fund_code
+        """
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        info = self.db.query_df(sql)
+        if info.empty:
+            return {
+                "fund_count": 0,
+                "symbol_count": 0,
+                "rows_written": 0,
+                "fallback_count": 0,
+                "failed_symbols": [],
+            }
+
+        resolved: list[dict] = []
+        fallback_count = 0
+        for _, r in info.iterrows():
+            fund_code = self._norm_code(r.get("fund_code"))
+            if not fund_code:
+                continue
+            bench_text = self._to_str(r.get("benchmark"))
+            extracted = self._extract_index_code_from_text(bench_text)
+            symbol = extracted or self._norm_index_symbol(fallback_benchmark_code)
+            if not symbol:
+                continue
+            if extracted is None:
+                fallback_count += 1
+            resolved.append(
+                {
+                    "fund_code": fund_code,
+                    "benchmark_code": symbol,
+                    "benchmark_name": bench_text,
+                }
+            )
+        if not resolved:
+            return {
+                "fund_count": 0,
+                "symbol_count": 0,
+                "rows_written": 0,
+                "fallback_count": fallback_count,
+                "failed_symbols": [],
+            }
+
+        target_df = pd.DataFrame(resolved)
+        grouped = target_df.groupby("benchmark_code")
+        total_rows = 0
+        failed_symbols: list[str] = []
+
+        sql_upsert = """
+        INSERT INTO fund_benchmark_index
+        (fund_code, benchmark_code, benchmark_name, nav_date, close_value, daily_return)
+        VALUES
+        (:fund_code, :benchmark_code, :benchmark_name, :nav_date, :close_value, :daily_return)
+        ON DUPLICATE KEY UPDATE
+        benchmark_code=VALUES(benchmark_code),
+        benchmark_name=VALUES(benchmark_name),
+        close_value=VALUES(close_value),
+        daily_return=VALUES(daily_return),
+        updated_at=CURRENT_TIMESTAMP
+        """
+
+        for symbol, g in grouped:
+            try:
+                hist = self._fetch_index_hist_df(symbol, start_date, end_date)
+            except Exception:
+                hist = pd.DataFrame()
+            if hist.empty:
+                failed_symbols.append(str(symbol))
+                continue
+            recs: list[dict] = []
+            for _, fund_row in g.iterrows():
+                for _, idx_row in hist.iterrows():
+                    recs.append(
+                        {
+                            "fund_code": fund_row["fund_code"],
+                            "benchmark_code": fund_row["benchmark_code"],
+                            "benchmark_name": fund_row["benchmark_name"],
+                            "nav_date": idx_row["nav_date"],
+                            "close_value": self._to_float(idx_row["close_value"]),
+                            "daily_return": self._to_float(idx_row["daily_return"]),
+                        }
+                    )
+            total_rows += self._upsert(sql_upsert, recs)
+
+        return {
+            "fund_count": int(target_df["fund_code"].nunique()),
+            "symbol_count": int(target_df["benchmark_code"].nunique()),
+            "rows_written": int(total_rows),
+            "fallback_count": int(fallback_count),
+            "failed_symbols": failed_symbols,
+        }
 
     def fetch_fund_info(self, limit: int | None = None) -> pd.DataFrame:
         """抓取基金基础列表（代码、名称、类型）。"""

@@ -30,6 +30,22 @@ CREATE TABLE IF NOT EXISTS fund_nav (
     CONSTRAINT fk_fund_nav_info FOREIGN KEY (fund_code) REFERENCES fund_info(fund_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='基金净值';
 
+CREATE TABLE IF NOT EXISTS fund_benchmark_index (
+    id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT COMMENT '主键ID',
+    fund_code VARCHAR(16) NOT NULL COMMENT '基金代码',
+    benchmark_code VARCHAR(32) NOT NULL COMMENT '基准指数代码',
+    benchmark_name VARCHAR(128) NULL COMMENT '基准指数名称',
+    nav_date DATE NOT NULL COMMENT '交易日期',
+    close_value DECIMAL(16,6) NULL COMMENT '指数收盘点位',
+    daily_return DECIMAL(10,4) NULL COMMENT '指数日涨跌幅(%)',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    UNIQUE KEY uk_fund_benchmark_index (fund_code, nav_date),
+    KEY idx_benchmark_code_date (benchmark_code, nav_date),
+    KEY idx_fund_benchmark_date (fund_code, nav_date),
+    CONSTRAINT fk_fund_benchmark_info FOREIGN KEY (fund_code) REFERENCES fund_info(fund_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='基金对应基准指数行情（用于Alpha计算）';
+
 CREATE TABLE IF NOT EXISTS fund_holding (
     id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT COMMENT '主键ID',
     fund_code VARCHAR(16) NOT NULL COMMENT '基金代码',

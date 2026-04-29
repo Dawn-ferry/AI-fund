@@ -113,6 +113,30 @@ class FundDataLoader:
             conn.execute(sql, records)
         return len(records)
 
+    def load_fund_benchmark_index_csv(self, csv_path: str) -> int:
+        """导入基金基准指数行情 CSV。"""
+        df = pd.read_csv(csv_path)
+        needed = ["fund_code", "benchmark_code", "nav_date"]
+        self._check_cols(df, needed, csv_path)
+        records = df.where(pd.notnull(df), None).to_dict(orient="records")
+        sql = text(
+            """
+            INSERT INTO fund_benchmark_index
+            (fund_code, benchmark_code, benchmark_name, nav_date, close_value, daily_return)
+            VALUES
+            (:fund_code, :benchmark_code, :benchmark_name, :nav_date, :close_value, :daily_return)
+            ON DUPLICATE KEY UPDATE
+            benchmark_code=VALUES(benchmark_code),
+            benchmark_name=VALUES(benchmark_name),
+            close_value=VALUES(close_value),
+            daily_return=VALUES(daily_return),
+            updated_at=CURRENT_TIMESTAMP
+            """
+        )
+        with self.db.engine.begin() as conn:
+            conn.execute(sql, records)
+        return len(records)
+
     @staticmethod
     def _check_cols(df: pd.DataFrame, needed: list[str], path: str) -> None:
         """校验 CSV 必需字段。"""

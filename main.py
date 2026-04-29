@@ -115,6 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_load.add_argument("--nav")
     p_load.add_argument("--holding")
     p_load.add_argument("--manager")
+    p_load.add_argument("--benchmark-index")
 
     p_fetch_fund = sub.add_parser("fund-fetch-all", help="自动拉取基金数据并入库")
     p_fetch_fund.add_argument("--start", default="2024-01-01", help="净值开始日期")
@@ -177,6 +178,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--run-immediately",
         action="store_true",
         help="定时模式下先立刻执行一次，再进入每日调度",
+    )
+
+    p_bench = sub.add_parser("benchmark-fetch", help="抓取并入库基金基准指数日线")
+    p_bench.add_argument("--fund-code", required=True, help="基金代码，如 006329")
+    p_bench.add_argument(
+        "--benchmark-code",
+        required=True,
+        help="指数代码，如 000300 / 000300.SH / sh000300",
+    )
+    p_bench.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD")
+    p_bench.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD")
+    p_bench.add_argument("--benchmark-name", required=False, help="指数名称，可选")
+
+    p_bench_all = sub.add_parser(
+        "benchmark-fetch-all", help="按 fund_info 全量抓取基金基准指数并入库"
+    )
+    p_bench_all.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD")
+    p_bench_all.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD")
+    p_bench_all.add_argument(
+        "--limit", type=int, default=None, help="可选：仅处理前 N 只基金用于测试"
+    )
+    p_bench_all.add_argument(
+        "--fallback-benchmark-code",
+        default="000300",
+        help="fund_info.benchmark 提取不到指数代码时的兜底指数，默认 000300",
     )
 
     sub.add_parser("fund-fix-duplicates", help="清理基金表重复数据")
@@ -667,6 +693,11 @@ def main():
                 print(
                     f"[导入] fund_manager: {loader.load_fund_manager_csv(args.manager)}"
                 )
+            if args.benchmark_index:
+                print(
+                    "[导入] fund_benchmark_index: "
+                    f"{loader.load_fund_benchmark_index_csv(args.benchmark_index)}"
+                )
             return
 
         if args.cmd == "fund-fetch-all":
@@ -716,6 +747,36 @@ def main():
                 with_scale=args.with_scale,
             )
             print("[完成] 基金增量抓取结果:")
+            for k, v in stats.items():
+                print(f"  - {k}: {v}")
+            return
+
+        if args.cmd == "benchmark-fetch":
+            fetcher = FundFetcher(db)
+            n = fetcher.sync_fund_benchmark_index(
+                fund_code=args.fund_code,
+                benchmark_code=args.benchmark_code,
+                start_date=args.start,
+                end_date=args.end,
+                benchmark_name=args.benchmark_name,
+            )
+            print("[完成] 基准指数抓取入库结果:")
+            print(f"  - fund_code: {args.fund_code}")
+            print(f"  - benchmark_code: {args.benchmark_code}")
+            print(f"  - start: {args.start}")
+            print(f"  - end: {args.end}")
+            print(f"  - rows_written: {n}")
+            return
+
+        if args.cmd == "benchmark-fetch-all":
+            fetcher = FundFetcher(db)
+            stats = fetcher.sync_all_fund_benchmark_index(
+                start_date=args.start,
+                end_date=args.end,
+                limit=args.limit,
+                fallback_benchmark_code=args.fallback_benchmark_code,
+            )
+            print("[完成] 全量基准指数抓取入库结果:")
             for k, v in stats.items():
                 print(f"  - {k}: {v}")
             return
